@@ -111,6 +111,33 @@ def elapsed(start, end):
     return timedelta(seconds=round((end - start).total_seconds()))
 
 
+# (step, elapsed) for each timed step of this run, in order, for the summary
+# printed at the end of the log.
+STEP_TIMES = []
+
+
+def time_log(state, step, started):
+    """Print a step's TimeLog line and keep its time for the summary."""
+    took = elapsed(started, datetime.now())
+    STEP_TIMES.append((step, took))
+    print('# TimeLog - %s %s elapsed %s' % (state, step, took))
+
+
+def print_time_summary(state, total):
+    """Each timed step's elapsed time, then the rest and the total.
+
+    A failed run lists only the steps that finished; the time of the step it
+    failed in is part of "other".
+    """
+    width = max([len(step) for step, _ in STEP_TIMES] + [len('Total')])
+    print('# TimeLog summary - %s' % state)
+    for step, took in STEP_TIMES:
+        print('#   %-*s  %s' % (width, step, took))
+    rest = total - sum((took for _, took in STEP_TIMES), timedelta())
+    print('#   %-*s  %s' % (width, 'other', rest))
+    print('#   %-*s  %s' % (width, 'Total', total))
+
+
 class Terminated(BaseException):
     """Raised by the SIGTERM handler, so a plain kill goes down the same path as
     any other failure and is recorded FAILED."""
@@ -644,7 +671,7 @@ def run_state(state, job_id, be_update_path=None, skip_download=False):
 
         started = datetime.now()
         run([py, SCRIPT_DIR / 'download.py', '--job-id=%s' % job_id, state])
-        print('# TimeLog - %s Downloading elapsed %s' % (state, elapsed(started, datetime.now())))
+        time_log(state, 'Downloading', started)
 
     if state == 'sh':
         # SH ships no street-name catalogue; make_nas.py refuses to emit a .lst
@@ -659,10 +686,10 @@ def run_state(state, job_id, be_update_path=None, skip_download=False):
     if not skip_download:
         started = datetime.now()
         validate_nas_files(state, job_id)
-        print('# TimeLog - %s XML validation elapsed %s' % (state, elapsed(started, datetime.now())))
+        time_log(state, 'XML validation', started)
         started = datetime.now()
         archive_nas_files(state, job_id)
-        print('# TimeLog - %s Archive NAS files elapsed %s' % (state, elapsed(started, datetime.now())))
+        time_log(state, 'Archive NAS files', started)
 
     # An `update` state writes differentially into the database that is already
     # live, so there is nothing to create, promote or swap -- doing any of those
@@ -693,7 +720,7 @@ def run_state(state, job_id, be_update_path=None, skip_download=False):
         # And a live copy to roll back to without a restore. Aborts the run if the
         # live database never goes idle -- safe, since the importer has not started.
         clone_live_database(state, job_id)
-        print('# TimeLog - %s Dump live db for alkis-update elapsed %s' % (state, elapsed(started, datetime.now())))
+        time_log(state, 'Dump live db for alkis-update', started)
     else:
         if skip_download:
             drop_job_databases(state, job_id)
@@ -703,7 +730,9 @@ def run_state(state, job_id, be_update_path=None, skip_download=False):
     # cwd matters: alkis-import.sh resolves its own helpers relative to itself.
     started = datetime.now()
     run(['bash', ALKIS_IMPORT, lst_path(state, job_id)], cwd=str(ALKIS_IMPORT.parent))
-    print('# TimeLog - %s Alkis-import elapsed %s' % (state, elapsed(started, datetime.now())))
+    time_log(state, 'Alkis-import', started)
+    # Restarted so "Dump for backup" times only what follows the import.
+    started = datetime.now()
 
     # The importer has read everything it needs and this job's own files are
     # already in backup_dir, so the older runs' bulk goes now -- before the dumps,
@@ -731,7 +760,7 @@ def run_state(state, job_id, be_update_path=None, skip_download=False):
             print('first job for %s: nothing retired, so nothing to dump' % state)
 
     prune_prev_databases(state)
-    print('# TimeLog - %s Dump for backup elapsed %s' % (state, elapsed(started, datetime.now())))
+    time_log(state, 'Dump for backup', started)
 
 
 def build_parser():
@@ -828,6 +857,7 @@ def main(argv):
             finished = datetime.now()
             print('# %s end     %s' % (state, finished.strftime(TIME_FMT)))
             print('# TimeLog - %s Total elapsed %s' % (state, elapsed(started, finished)))
+            print_time_summary(state, elapsed(started, finished))
 
     # The total is only known once the tee has closed, so append it to the log
     # rather than leaving it terminal-only.
