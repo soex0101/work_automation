@@ -955,36 +955,36 @@ def sn():
 
 
 # --------------------------------------------------------------------------
-# Thueringen -- Atom service document
+# Thueringen -- fixed package list, one per Katasterbereich
 # --------------------------------------------------------------------------
 
-TH_URL = 'https://geoportal.geoportal-th.de/dienste/atom_th_alkis?type=dataset'
-TH_TITLE_TERMS = ('ALKIS im NAS Format', 'zusammengefasst', 'EPSG:25832')
+# The portal serves the state as eight Katasterbereich packages at stable urls.
+# The query string only labels the download for the portal's statistics; the
+# file name is the part before it.
+TH_URLS = [
+    'https://opengeodata.thueringen.de/ALKIS/NAS/ALKIS_KB51_nas.zip?type=kb&id=3&log=Erfurt',
+    'https://opengeodata.thueringen.de/ALKIS/NAS/ALKIS_KB52_nas.zip?type=kb&id=8&log=Artern',
+    'https://opengeodata.thueringen.de/ALKIS/NAS/ALKIS_KB53_nas.zip?type=kb&id=2&log=Gotha',
+    'https://opengeodata.thueringen.de/ALKIS/NAS/ALKIS_KB54_nas.zip?type=kb&id=7&log=Leinefelde-Worbis',
+    'https://opengeodata.thueringen.de/ALKIS/NAS/ALKIS_KB55_nas.zip?type=kb&id=5&log=P%C3%B6%C3%9Fneck',
+    'https://opengeodata.thueringen.de/ALKIS/NAS/ALKIS_KB56_nas.zip?type=kb&id=1&log=Saalfeld',
+    'https://opengeodata.thueringen.de/ALKIS/NAS/ALKIS_KB57_nas.zip?type=kb&id=6&log=Schmalkalden',
+    'https://opengeodata.thueringen.de/ALKIS/NAS/ALKIS_KB58_nas.zip?type=kb&id=4&log=Zeulenroda-Triebes',
+]
+
+
+def th_name(url):
+    """ALKIS_KB51_nas.zip for its url: the last path segment, query dropped."""
+    return url.split('?', 1)[0].rsplit('/', 1)[1]
 
 
 def th_links():
-    r = requests.get(TH_URL, timeout=TIMEOUT)
-    r.raise_for_status()
-    soup = BeautifulSoup(r.content, 'xml')
-
-    urls = []
-    for title in soup.find_all('title'):
-        text = title.get_text(strip=True)
-        if not all(term in text for term in TH_TITLE_TERMS):
-            continue
-        entry = title.find_parent('entry')
-        if entry is None:
-            continue
-        for link in entry.find_all('link', rel='section'):
-            href = link.get('href')
-            if href:
-                urls.append(href)
-    return urls
+    return list(TH_URLS)
 
 
 def th():
     def handle(url):
-        target = unzip_by_name('th', download_archive('th', url))
+        target = unzip_by_name('th', download_archive('th', url, th_name(url)))
         extract_inner_zips(target)
     process_urls(th_links(), handle)
 

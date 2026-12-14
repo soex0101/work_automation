@@ -15,12 +15,16 @@ Mints a job id from the current time, then:
     delete every older job's data and staging folders
     ALTER DATABASE ... RENAME TO ...       drop the _importing suffix
     pg_dump -Fc this job's database        -> backup/<state>/<id>/<db>.dump
-    swap into <state>_alkis                once nothing is connected to it
-    pg_dump -Fc the retired database       -> backup/<state>/<id>/<state>_old_<id>.dump
-    drop surplus <state>_old_<id> databases
+    pg_dump -Fc <state>_alkis, which the swap retires
+                                           -> backup/<state>/<id>/<state>_alkis_old_<id>.dump
+    drop surplus <state>_alkis_old_<id> databases
+    swap into <state>_alkis                last, once nothing is connected to it;
+                                           if that never happens: SWAP_PENDING, the
+                                           swap is left to be done by hand
     update_history row                     PROCESSING at the start, then COMPLETE
-                                           once every stage above succeeded, or
-                                           FAILED with the error
+                                           once every stage above succeeded,
+                                           SWAP_PENDING if only the swap is left
+                                           (exit status 3), or FAILED with the error
 
 Every stage is a subprocess; a non-zero exit aborts the run, so a failed download
 never reaches the importer. Paths come from config.ini.
@@ -415,10 +419,13 @@ def create_database(state, job_id):
     database means something is wrong and should stop the run.
     """
     name = db_name(state, job_id, importing=True)
-    if not wait_until_idle(TEMPLATE_DB):
-        raise RuntimeError('%s never went idle; cannot create %s from it'
-                           % (TEMPLATE_DB, name))
-    psql('CREATE DATABASE "%s" TEMPLATE "%s";' % (name, TEMPLATE_DB), DB_MAINTENANCE)
+    try:
+        run_when_free(TEMPLATE_DB, 'CREATE DATABASE "%s" TEMPLATE "%s";' % (name, TEMPLATE_DB))
+    except StillConnected as exc:
+        fail('Could not create %s: %s. %s is created as a copy of %s, which needs '
+             'nothing connected to it, so nothing was imported. Close those connections '
+             'and rerun this job with --job-id=%s --skip-download.'
+             % (name, exc.detail(), name, TEMPLATE_DB, job_id))
     psql('CREATE EXTENSION IF NOT EXISTS postgis;', name)
     print('database %s created with postgis' % name)
 
@@ -502,20 +509,23 @@ def prev_databases(state):
     return [n for n in listed.splitlines() if n.strip()]
 
 
-def prune_prev_databases(state):
-    """Keep the newest KEEP_PREV_DB retired databases, dropping the rest."""
+def prune_prev_databases(state, keep_count=None):
+    """Keep the newest keep_count (default KEEP_PREV_DB) retired databases,
+    dropping the rest."""
+    if keep_count is None:
+        keep_count = KEEP_PREV_DB
     names = prev_databases(state)   # oldest first
 
-    # Not names[-KEEP_PREV_DB:] -- at 0 that is names[0:], i.e. everything, which
+    # Not names[-keep_count:] -- at 0 that is names[0:], i.e. everything, which
     # would keep them all instead of dropping them all.
-    if KEEP_PREV_DB <= 0:
+    if keep_count <= 0:
         keep, stale = [], names
     else:
-        keep, stale = names[-KEEP_PREV_DB:], names[:-KEEP_PREV_DB]
+        keep, stale = names[-keep_count:], names[:-keep_count]
 
     if not stale:
-        print('retired databases: %d, nothing to drop (keep_prev_db=%d)'
-              % (len(names), KEEP_PREV_DB))
+        print('retired databases: %d, nothing to drop (keeping %d)'
+              % (len(names), keep_count))
         return []
 
     print('retired databases: %d, keeping %s' % (len(names), ', '.join(keep) or 'none'))
@@ -543,30 +553,130 @@ def database_exists(name):
     return psql_value("SELECT 1 FROM pg_database WHERE datname = '%s';" % name) == '1'
 
 
-def connection_count(name):
-    value = psql_value(
-        "SELECT count(*) FROM pg_stat_activity "
-        "WHERE datname = '%s' "
-        "AND state IS DISTINCT FROM 'idle' "
-        "AND query NOT LIKE '/*pga4dash*/%%';" % name
-    )
-    return int(value or 0)
+def open_sessions(name):
+    """One line per session connected to name.
+
+    Every session counts, idle ones included: ALTER DATABASE ... RENAME and
+    CREATE DATABASE ... TEMPLATE refuse while any is connected, whatever it is
+    doing.
+    """
+    listed = psql_value(
+        "SELECT format('pid %%s, user %%s, app %%s, from %%s, %%s', pid, usename, "
+        "coalesce(nullif(application_name, ''), '-'), "
+        "coalesce(client_addr::text, 'local'), coalesce(state, '-')) "
+        "FROM pg_stat_activity WHERE datname = '%s' ORDER BY pid;" % name)
+    return [line for line in listed.splitlines() if line.strip()]
 
 
-def wait_until_idle(name):
-    """Poll until nothing is connected to name. True if it went idle in time."""
+class StillConnected(Exception):
+    """name never had all its sessions closed in the time allowed."""
+
+    def __init__(self, name, sessions, waited):
+        super().__init__(name)
+        self.name, self.sessions, self.waited = name, sessions, waited
+
+    def detail(self):
+        """'<name> still had N connection(s) after waiting ...; still connected: ...'"""
+        listed = '; '.join(self.sessions) or 'none at the last check, but clients kept reconnecting'
+        return ('%s still had %d connection(s) after waiting %s, checked every %s. '
+                'Still connected: %s'
+                % (self.name, len(self.sessions), self.waited,
+                   timedelta(seconds=SWAP_RETRY_SECONDS), listed))
+
+
+def fail(message):
+    """Print message as the run's FAILED line and stop the run with it."""
+    print('FAILED: %s' % message)
+    raise RuntimeError(message)
+
+
+def run_when_free(name, sql):
+    """Run sql, which needs no session on name, as soon as name has none.
+
+    Waits rather than terminating anyone: checks every SWAP_RETRY_SECONDS, at
+    most SWAP_RETRY_COUNT times, printing who is connected. A client that
+    connects between a clear check and sql makes sql fail with "being accessed
+    by other users"; that is waited out like any other connection. Raises
+    StillConnected once the checks run out.
+    """
+    started = datetime.now()
+    sessions = []
     for attempt in range(1, SWAP_RETRY_COUNT + 1):
-        open_now = connection_count(name)
-        if open_now == 0:
-            print('check %d/%d: %s has no open connections'
-                  % (attempt, SWAP_RETRY_COUNT, name))
-            return True
+        sessions = open_sessions(name)
+        if not sessions:
+            print('check %d/%d: %s has no connections' % (attempt, SWAP_RETRY_COUNT, name))
+            print('+ %s' % sql)
+            result = subprocess.run(
+                ['psql', '-v', 'ON_ERROR_STOP=1'] + conn_args()
+                + ['-d', DB_MAINTENANCE, '-c', sql],
+                env=db_env(), capture_output=True, text=True)
+            if result.returncode == 0:
+                return
+            print(result.stderr.strip())
+            if 'is being accessed by other users' not in result.stderr:
+                raise subprocess.CalledProcessError(result.returncode, sql)
+            print('a client connected to %s just before; waiting again' % name)
+            sessions = open_sessions(name)
+        else:
+            print('check %d/%d: %s has %d connection(s):'
+                  % (attempt, SWAP_RETRY_COUNT, name, len(sessions)))
+            for session in sessions:
+                print('    %s' % session)
+        if attempt < SWAP_RETRY_COUNT:
+            print('next check in %s' % timedelta(seconds=SWAP_RETRY_SECONDS))
+            time.sleep(SWAP_RETRY_SECONDS)
+    raise StillConnected(name, sessions, elapsed(started, datetime.now()))
 
-        print('check %d/%d: %s has %d open connection(s), retrying in %ds'
-              % (attempt, SWAP_RETRY_COUNT, name, open_now, SWAP_RETRY_SECONDS))
-        time.sleep(SWAP_RETRY_SECONDS)
 
-    return False
+def job_status(state, job_id):
+    """The update_history status of state's job, or None (no row, or the database
+    cannot be read -- then nothing is known to refuse on)."""
+    try:
+        rows = state_db.execute('SELECT status FROM public.update_history '
+                                'WHERE state = %s AND job = %s', (state, job_id))
+    except psycopg2.Error:
+        return None
+    return rows[0][0] if rows else None
+
+
+class SwapPending(Exception):
+    """The job is imported and every step but the swap is done; the swap gave up
+    waiting for the live database and is left to be done by hand. Recorded as
+    SWAP_PENDING, not FAILED."""
+
+
+def swap_pending_message(state, job_id, exc, swap_sql):
+    """What is left to do by hand, with the SQL for it. The first line sums it up
+    (the panel lists runs by it); the rest goes into update_history.error_message
+    as well."""
+    live, fresh, previous = live_db(state), db_name(state, job_id), old_db(state, job_id)
+    sessions = '\n'.join('    %s' % s for s in exc.sessions) or \
+        '    none at the last check, but clients kept reconnecting'
+    return '\n'.join([
+        'Swap pending: %s is imported, but %s still had connections after waiting %s '
+        '(checked every %s), so it was not swapped in.'
+        % (fresh, live, exc.waited, timedelta(seconds=SWAP_RETRY_SECONDS)),
+        '%s is unchanged and still serves the previous data. Everything else in this run '
+        'is done, including the dumps %s.dump and %s.dump. Only the swap is left, to be '
+        'done by hand.' % (live, fresh, previous),
+        'Still connected at the last check:',
+        sessions,
+        '',
+        '1. See who is connected to %s (from any database on this server):' % live,
+        "   SELECT pid, usename, application_name, client_addr, state, backend_start, "
+        "state_change, left(query, 80) AS query FROM pg_stat_activity WHERE datname = '%s';"
+        % live,
+        '2. Disconnect them (their clients reconnect on their own and then get the new data):',
+        "   SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '%s' "
+        "AND pid <> pg_backend_pid();" % live,
+        '3. Right after that, connected to the %s database, swap:' % DB_MAINTENANCE,
+    ] + ['   %s' % sql for sql in swap_sql] + [
+        '   If the first ALTER says %s is being accessed by other users, a client '
+        'reconnected in between: repeat 2 and 3.' % live,
+        '4. Record the swap, in the %s database:' % state_db.STATE_DB,
+        "   UPDATE public.update_history SET status = 'COMPLETE', finished = now() "
+        "WHERE state = '%s' AND job = '%s';" % (state, job_id),
+    ])
 
 
 def swap_live_database(state, job_id):
@@ -584,19 +694,20 @@ def swap_live_database(state, job_id):
         psql('ALTER DATABASE "%s" RENAME TO "%s";' % (fresh, live), DB_MAINTENANCE)
         return None
 
-    if not wait_until_idle(live):
-        print('FAILED: %s still has open connections after %d checks over %ds; '
-              'left %s in place and did not swap'
-              % (live, SWAP_RETRY_COUNT, SWAP_RETRY_COUNT * SWAP_RETRY_SECONDS, fresh))
-        raise RuntimeError('%s never went idle; swap abandoned' % live)
-
     previous = old_db(state, job_id)
-    psql('ALTER DATABASE "%s" RENAME TO "%s";' % (live, previous), DB_MAINTENANCE)
-    psql('ALTER DATABASE "%s" RENAME TO "%s";' % (fresh, live), DB_MAINTENANCE)
+    retire = 'ALTER DATABASE "%s" RENAME TO "%s";' % (live, previous)
+    promote = 'ALTER DATABASE "%s" RENAME TO "%s";' % (fresh, live)
     # Marks the database as ours to retire later, and records the job id the name
     # alone cannot be trusted to carry.
-    psql('COMMENT ON DATABASE "%s" IS \'%s%s\';' % (previous, PREV_MARKER, job_id),
-         DB_MAINTENANCE)
+    mark = 'COMMENT ON DATABASE "%s" IS \'%s%s\';' % (previous, PREV_MARKER, job_id)
+    try:
+        run_when_free(live, retire)
+    except StillConnected as exc:
+        message = swap_pending_message(state, job_id, exc, (retire, promote, mark))
+        print(message)
+        raise SwapPending(message)
+    psql(promote, DB_MAINTENANCE)
+    psql(mark, DB_MAINTENANCE)
     print('swapped: %s -> %s, then %s -> %s' % (live, previous, fresh, live))
     return previous
 
@@ -614,13 +725,13 @@ def clone_live_database(state, job_id):
     live = live_db(state)
     clone = old_db(state, job_id)
 
-    if not wait_until_idle(live):
-        print('FAILED: %s still has open connections after %d checks over %ds; '
-              'cannot clone it to %s, so not importing'
-              % (live, SWAP_RETRY_COUNT, SWAP_RETRY_COUNT * SWAP_RETRY_SECONDS, clone))
-        raise RuntimeError('%s never went idle; clone abandoned' % live)
-
-    psql('CREATE DATABASE "%s" TEMPLATE "%s";' % (clone, live), DB_MAINTENANCE)
+    try:
+        run_when_free(live, 'CREATE DATABASE "%s" TEMPLATE "%s";' % (clone, live))
+    except StillConnected as exc:
+        fail('Could not copy %s to %s: %s. That copy is the rollback point the in-place '
+             'update needs, so nothing was imported and %s is unchanged. Close those '
+             'connections and rerun this job with --job-id=%s --skip-download.'
+             % (live, clone, exc.detail(), live, job_id))
     psql('COMMENT ON DATABASE "%s" IS \'%s%s\';' % (clone, PREV_MARKER, job_id),
          DB_MAINTENANCE)
     print('cloned %s -> %s' % (live, clone))
@@ -749,15 +860,26 @@ def run_state(state, job_id, be_update_path=None, skip_download=False):
         # the data is known good.
         promote_database(state, job_id)
 
-        # Dumped before the swap: the swap can time out waiting for the live database
-        # to go idle, and this job's freshly imported data should be archived either way.
         dump_database(state, job_id, db_name(state, job_id))
 
-        retired = swap_live_database(state, job_id)
-        if retired:
-            dump_database(state, job_id, retired)
+        # Everything else happens before the swap, so the swap is the last step: it
+        # can wait hours for the live database to go idle, and if it gives up it is
+        # the only thing left to do, by hand.
+        if database_exists(live):
+            # The swap retires live as old_db(); its data is the same now, so it is
+            # dumped under that name already.
+            dump_database(state, job_id, live, filename=old_db(state, job_id))
+            # One fewer than configured: the swap adds the database it retires.
+            prune_prev_databases(state, max(KEEP_PREV_DB - 1, 0))
         else:
-            print('first job for %s: nothing retired, so nothing to dump' % state)
+            print('first job for %s: nothing to retire, so nothing to dump' % state)
+            prune_prev_databases(state)
+        time_log(state, 'Dump for backup', started)
+
+        started = datetime.now()
+        swap_live_database(state, job_id)
+        time_log(state, 'Swap live db', started)
+        return
 
     prune_prev_databases(state)
     time_log(state, 'Dump for backup', started)
@@ -811,6 +933,13 @@ def main(argv):
         if state in EXTERNAL:
             parser.error('--skip-download does not apply to %s: its own script '
                          'does the download' % state)
+        # Checked now: this run's own PROCESSING row replaces the status once it
+        # starts. A rerun would drop the finished import and import it again.
+        if job_status(state, args.job_id) == 'SWAP_PENDING':
+            parser.error('job %s of %s is SWAP_PENDING: it is imported and only the swap '
+                         'is left. Swap it by hand as its update_history.error_message '
+                         'describes, instead of importing it again'
+                         % (args.job_id, state))
     if args.be_update_path and state != 'be':
         parser.error('--be-update-path applies only to be')
     # With --skip-download the delivery was already unpacked by the earlier run.
@@ -841,8 +970,13 @@ def main(argv):
         print('#' * 60)
         signal.signal(signal.SIGTERM, on_sigterm)
         lock = start_history(state, job_id, started)
+        pending = False
         try:
             run_state(state, job_id, args.be_update_path, args.skip_download)
+        except SwapPending as exc:
+            # Imported, only the swap is left: not a failure.
+            record_history(state, job_id, started, 'SWAP_PENDING', datetime.now(), str(exc))
+            pending = True
         except BaseException as exc:
             # BaseException so Ctrl+C and SIGTERM are recorded too; re-raised as is.
             reason = '%s: %s' % (type(exc).__name__, exc) if str(exc) else type(exc).__name__
@@ -861,12 +995,17 @@ def main(argv):
 
     # The total is only known once the tee has closed, so append it to the log
     # rather than leaving it terminal-only.
-    summary = 'job %s complete, elapsed %s' % (job_id, elapsed(started, datetime.now()))
+    if pending:
+        summary = ('job %s imported, swap pending: swap %s by hand, as described above; '
+                   'elapsed %s' % (job_id, live_db(state), elapsed(started, datetime.now())))
+    else:
+        summary = 'job %s complete, elapsed %s' % (job_id, elapsed(started, datetime.now()))
     print()
     print(summary)
     with log.open('a', encoding='utf-8') as fh:
         fh.write(summary + '\n')
-    return 0
+    # Non-zero, so a run that still needs a hand is not mistaken for a clean one.
+    return 3 if pending else 0
 
 
 if __name__ == '__main__':

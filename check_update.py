@@ -576,40 +576,30 @@ def sn_recorder(staged):
 
 
 def th_marker(last_seen=None):
-    """Thueringen: the <updated> of the feed entries download.th_links() takes.
+    """Thueringen: the Last-Modified of each of the eight packages, by file name.
 
-    The same feed and the same title filter, so the marker follows exactly the
-    packages that get downloaded -- the feed also carries Shape and flurweise
-    entries with their own stamps, and those are not ours. Keyed by title, since
-    a future feed may match more than one entry.
-
-    Deliberately not the feed-level <updated>: it moves when any entry does,
-    including the ones we ignore.
+    One HEAD per url in download.TH_URLS, nothing downloaded. The portal is a
+    plain Apache serving the zips, so Last-Modified moves when a file is replaced.
     """
-    r = requests.get(download.TH_URL, timeout=TIMEOUT)
-    r.raise_for_status()
-    soup = BeautifulSoup(r.content, 'xml')
-
     marker = {}
-    for entry in soup.find_all('entry'):
-        title_tag = entry.find('title')
-        title = title_tag.get_text(strip=True) if title_tag else ''
-        if not all(term in title for term in download.TH_TITLE_TERMS):
+    for url in download.TH_URLS:
+        name = download.th_name(url)
+        r = requests.head(url, timeout=TIMEOUT, allow_redirects=True)
+        r.raise_for_status()
+        stamp = r.headers.get('Last-Modified')
+        if not stamp:
+            print('  %s: no Last-Modified, left out of the marker' % name)
             continue
-        updated = entry.find('updated')
-        if updated is None:
-            print('  %s: no updated, left out of the marker' % title)
-            continue
-        marker[title] = updated.get_text(strip=True)
+        marker[name] = stamp
 
     if not marker:
-        raise RuntimeError('th: no entry matching %s at %s'
-                           % (' + '.join(download.TH_TITLE_TERMS), download.TH_URL))
+        raise RuntimeError('th: none of the %d packages sent a Last-Modified'
+                           % len(download.TH_URLS))
     return marker
 
 
 def th_recorder(staged):
-    """Thueringen: re-read the feed. One request, nothing downloaded."""
+    """Thueringen: HEAD the eight packages again. Nothing downloaded."""
     return th_marker()
 
 

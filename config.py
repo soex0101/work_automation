@@ -42,8 +42,8 @@ DB_MAINTENANCE = _parser.get('database', 'maintenance_db', fallback='postgres').
 # Holds update_state and update_history (state_db.py), on the same server.
 STATE_DB = _parser.get('database', 'state_db', fallback='alkis_scraper').strip()
 
-SWAP_RETRY_SECONDS = _parser.getint('swap', 'retry_seconds', fallback=30)
-SWAP_RETRY_COUNT = _parser.getint('swap', 'retry_count', fallback=20)
+SWAP_RETRY_SECONDS = _parser.getint('swap', 'retry_seconds', fallback=600)
+SWAP_RETRY_COUNT = _parser.getint('swap', 'retry_count', fallback=73)
 
 # Retired <state>_alkis_<job>_prev databases kept as rollback targets.
 KEEP_PREV_DB = _parser.getint('cleanup', 'keep_prev_db', fallback=1)

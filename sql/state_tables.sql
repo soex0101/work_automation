@@ -15,9 +15,11 @@ CREATE TABLE IF NOT EXISTS public.update_state (
 );
 
 -- One row per main.py run, written as PROCESSING when it starts and set to
--- COMPLETE once every stage has succeeded, or FAILED with the reason in
--- error_message. finished (and so elapsed) stays NULL while PROCESSING; a run
--- killed outright (SIGKILL, reboot) is left PROCESSING.
+-- COMPLETE once every stage has succeeded, SWAP_PENDING when the job is imported
+-- but the swap gave up waiting for the live database (left to be done by hand,
+-- as error_message describes), or FAILED with the reason in error_message.
+-- finished (and so elapsed) stays NULL while PROCESSING; a run killed outright
+-- (SIGKILL, reboot) is left PROCESSING.
 -- pid numbers the runs in the order they started; (state, job) stays unique,
 -- since that is what state_db.py's upsert matches on.
 CREATE TABLE IF NOT EXISTS public.update_history (
@@ -28,7 +30,7 @@ CREATE TABLE IF NOT EXISTS public.update_history (
     finished       timestamptz,
     elapsed        interval    GENERATED ALWAYS AS (finished - started) STORED,
     status         text        NOT NULL DEFAULT 'PROCESSING'
-                   CHECK (status IN ('PROCESSING', 'COMPLETE', 'FAILED')),
+                   CHECK (status IN ('PROCESSING', 'COMPLETE', 'FAILED', 'SWAP_PENDING')),
     error_message  text,
     UNIQUE (state, job)
 );
